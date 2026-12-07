@@ -1,0 +1,94 @@
+{
+  "manifest_version": "2.1.0",
+  "model_id": "histgradientboosting-fd001-v2.1",
+  "algorithm": "HistGradientBoostingRegressor",
+  "library_versions": {
+    "scikit-learn": "1.4+",
+    "joblib": "1.4+",
+    "pandas": "2.2+",
+    "numpy": "1.26+"
+  },
+  "target_policy": {
+    "policy": "Piecewise Linear Run-to-Failure (Capped Early Lifetime)",
+    "clip_threshold_cycles": 125,
+    "rationale": "Turbofan wear is physically undetectable during early cruise cycles. Capping the target at 125 cycles concentrates loss minimization on the active maintenance decision window without distorting gradient steps."
+  },
+  "feature_pipeline": {
+    "architecture": "Temporal Causal Rolling Windows + First-Cycle Baseline Drift",
+    "cross_engine_leakage_safety": "Strict GroupBy(engine_id)",
+    "rolling_windows": [
+      5,
+      15
+    ],
+    "lag_differences": [
+      1,
+      5
+    ],
+    "informative_sensors_count": 14,
+    "pruned_invariant_sensors_count": 7,
+    "total_engineered_features": 122
+  },
+  "evaluation_protocols": {
+    "raw_unclipped_official_test": {
+      "protocol_name": "Raw Unclipped Official Test Labels",
+      "target_definition": "Unmodified RUL_FD001.txt ground truth at final observed cycle",
+      "clip_threshold_cycles": null,
+      "description": "Standard NASA PHM 2008 competition benchmark on 100 held-out test engines at final observed cycle.",
+      "rmse": 13.9044,
+      "mae": 10.4044,
+      "r2": 0.888,
+      "nasa_score_total": 301.97,
+      "nasa_score_per_engine": 3.02,
+      "test_engines_count": 100
+    },
+    "clipped_125_ground_truth": {
+      "protocol_name": "Ground-Truth Labels Clipped at 125 Cycles",
+      "target_definition": "Piecewise linear ground truth min(RUL, 125) at final observed cycle",
+      "clip_threshold_cycles": 125,
+      "description": "Prognostic evaluation aligned with training target policy min(RUL, 125) on 100 held-out test engines at final observed cycle.",
+      "rmse": 13.0082,
+      "mae": 9.3344,
+      "r2": 0.8946,
+      "nasa_score_total": 280.35,
+      "nasa_score_per_engine": 2.8,
+      "test_engines_count": 100
+    }
+  },
+  "evaluation_regimes": {
+    "raw_unclipped_official_test_rmse": 13.9044,
+    "raw_unclipped_official_test_mae": 10.4044,
+    "raw_unclipped_official_test_r2": 0.888,
+    "raw_unclipped_official_nasa_score_total": 301.97,
+    "raw_unclipped_official_nasa_score_per_engine": 3.02,
+    "clipped_125_test_rmse": 13.0082,
+    "clipped_125_test_mae": 9.3344,
+    "clipped_125_test_r2": 0.8946,
+    "clipped_125_nasa_score_total": 280.35,
+    "clipped_125_nasa_score_per_engine": 2.8,
+    "cross_validation_rmse_mean": 13.76,
+    "test_engines_count": 100,
+    "train_engines_count": 100
+  },
+  "artifacts_sha256": {
+    "best_model_joblib": "a706de88a2424250193fafda1f8ed70e5f67aa8c4b07480dfbd04ca156c272a6",
+    "preprocessor_joblib": "516d95c4e950ec0821c47bcd93959963d8631a47a853615d382b19475f54c1d4",
+    "histgradientboosting_joblib": "a706de88a2424250193fafda1f8ed70e5f67aa8c4b07480dfbd04ca156c272a6",
+    "random_forest_joblib": "82f8ab701685c91720b1b67f406684892a569b44bcafb98a4f617465006f6d51",
+    "model_registry_json": "88f5a794d491d3b07dbbbd3d9f8d4586e8ef24016b8eb596fc6577fadfb2ba39"
+  },
+  "datasets_sha256": {
+    "train_FD001": "963b5e22825b34d8b21c69e1aeb4af3e647050eb672ee8834ba4b5d91d2de0f8",
+    "test_FD001": "3cda7109ce17bafb5443f2ac926cfcf88154b941b8c4cf95eb55d1ddd6f52851",
+    "RUL_FD001": "a19c8ec94931949d0485bdc35118206e9c81c4547b422efb9cf86f4ceddbceca"
+  },
+  "security_disclaimer": "SHA-256 checksums provide tamper-detection and integrity verification against accidental modification or corruption. When signed with an Ed25519 private key, the manifest cryptographically authenticates model and preprocessor artifacts against unauthorized tampering. Note: The unsigned file is not immutable and SHA-256 alone does not authenticate artifacts against an attacker with local filesystem write access; asymmetric Ed25519 digital signatures enforce cryptographic authentication.",
+  "mlflow_evaluation": "MLflow was evaluated as an artifact tracking option. For this self-contained NASA C-MAPSS benchmark research prototype, introducing MLflow would add heavy dependencies (sqlite/psycopg2, alembic, greenlet, sqlalchemy, cloudpickle, databricks-sdk), a separate tracking server, and container bloat without runtime benefit. A structured JSON manifest with SHA-256 checksums provides deterministic, zero-overhead artifact integrity verification and provenance tracking for offline and container-native execution. Note: As an unsigned manifest, SHA-256 checksums provide tamper-evidence against accidental corruption, but do not provide cryptographic authentication or immutability against an adversary with filesystem write access (which requires external digital signatures).",
+  "generated_at": "2026-10-21T07:22:59.180885+00:00",
+  "git_commit_baseline": "e99b497",
+  "signature": {
+    "algorithm": "Ed25519",
+    "key_id": "aerosentinel-ed25519-v1",
+    "signature_hex": "43da7ed8c5855483d0eec070cee9e34f592c089fe707a405eb6305ff01d0328a16b31637ee21967866f73bbea1e818fa02c9865cc86142f5ca134a2565861e0a",
+    "signed_at": "2026-10-21T07:22:59.182256+00:00"
+  }
+}

@@ -17,16 +17,23 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from aircraft_pm.config import (
+    AEROSENTINEL_ED25519_PUBLIC_KEY,
     CONSTANT_OR_LOW_VARIANCE_COLS,
     DEFAULT_CLIP_RUL,
     HEALTH_CRITICAL,
     HEALTH_WARNING,
     INFORMATIVE_SENSOR_COLS,
     MODELS_DIR,
+    REPORTS_DIR,
     SENSOR_DESCRIPTIONS,
 )
+
 from aircraft_pm.data import load_test_data, load_train_data
 from aircraft_pm.features import CMAPSSPreprocessor
+from aircraft_pm.drift import evaluate_feature_drift
+from aircraft_pm.crypto import ArtifactSecurityError, load_verified_model_pipeline
+from aircraft_pm.lineage import get_model_lineage_manifest
+from aircraft_pm.observability import ObservabilityMiddleware, metrics_collector
 from aircraft_pm.operations import (
     build_maintenance_queue,
     classify_health_status,
@@ -191,15 +198,25 @@ async def lifespan(app: FastAPI):
         with open(registry_path, "r", encoding="utf-8") as f:
             app_state["model_registry"] = json.load(f)
 
-    prep_path = MODELS_DIR / "preprocessor.joblib"
-    model_path = MODELS_DIR / "best_model.joblib"
+    try:
+        preprocessor, prod_model, manifest = load_verified_model_pipeline()
+        app_state["preprocessor"] = preprocessor
+        app_state["prod_model"] = prod_model
+        app_state["manifest"] = manifest
+        app_state["auth_status"] = "AUTHENTICATED"
+    except ArtifactSecurityError as e:
+        print(f"CRITICAL: Artifact security verification failed: {e}")
+        app_state["preprocessor"] = None
+        app_state["prod_model"] = None
+        app_state["auth_status"] = f"AUTH_FAILED: {e}"
+    except Exception as e:
+        print(f"Warning: Could not load model pipeline: {e}")
+        app_state["preprocessor"] = None
+        app_state["prod_model"] = None
+        app_state["auth_status"] = f"LOAD_FAILED: {e}"
 
-    if prep_path.exists() and model_path.exists():
+    if app_state["preprocessor"] is not None and app_state["prod_model"] is not None:
         try:
-            preprocessor = joblib.load(prep_path)
-            prod_model = joblib.load(model_path)
-            app_state["preprocessor"] = preprocessor
-            app_state["prod_model"] = prod_model
 
             # Precompute test fleet predictions once for fast summary retrieval
             if app_state["test_df"] is not None and app_state["test_last"] is not None:
@@ -227,9 +244,12 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="AeroGuard Prognostics API",
     description="High-performance backend serving NASA C-MAPSS FD001 predictive maintenance models.",
-    version="2.0.0",
+    version="2.1.0",
     lifespan=lifespan,
 )
+
+# Observability middleware for latency profiling and structured logging
+app.add_middleware(ObservabilityMiddleware)
 
 # Narrow CORS configuration for local frontend development
 app.add_middleware(
@@ -252,9 +272,9 @@ app.add_middleware(
 @app.get("/api/health", response_model=HealthResponse)
 def get_health():
     """Verify application readiness, dataset availability, and loaded model artifacts."""
-    model_loaded = app_state["prod_model"] is not None
-    prep_loaded = app_state["preprocessor"] is not None
-    data_loaded = app_state["test_df"] is not None
+    model_loaded = app_state.get("prod_model") is not None
+    prep_loaded = app_state.get("preprocessor") is not None
+    data_loaded = app_state.get("test_df") is not None
 
     if not (model_loaded and prep_loaded and data_loaded):
         raise HTTPException(
@@ -776,3 +796,99 @@ def export_maintenance_csv(
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# -------------------------------------------------------------
+# OBSERVABILITY, DRIFT, AND LINEAGE ENDPOINTS
+# -------------------------------------------------------------
+@app.get("/api/metrics")
+def get_system_metrics():
+    """Retrieve operational request counts, error rates, and latency distributions."""
+    return metrics_collector.get_snapshot()
+
+
+@app.get("/api/drift")
+def get_sensor_drift(
+    ks_alpha: float = Query(0.01, ge=0.001, le=0.1),
+    psi_warning: float = Query(0.10, ge=0.01, le=0.5),
+    psi_drift: float = Query(0.25, ge=0.10, le=1.0),
+):
+    """Evaluate non-parametric covariate distribution drift between FD001 train and test benchmark data."""
+    if "drift_report" not in app_state:
+        train_df = app_state.get("train_df")
+        test_df = app_state.get("test_df")
+
+        if train_df is None or test_df is None:
+            train_df, _ = load_train_data()
+            test_df, _, _ = load_test_data()
+
+        app_state["drift_report"] = evaluate_feature_drift(
+            reference_df=train_df,
+            current_df=test_df,
+            reference_name="NASA C-MAPSS FD001 Train (100 Engines, 20,631 Cycles)",
+            comparison_name="NASA C-MAPSS FD001 Test (100 Engines, 13,096 Cycles)",
+            ks_alpha=ks_alpha,
+            psi_warning_thresh=psi_warning,
+            psi_drift_thresh=psi_drift,
+        )
+
+    return app_state["drift_report"]
+
+
+@app.get("/api/models/lineage")
+def get_model_lineage():
+    """Retrieve cryptographic model lineage manifest, artifact SHA-256 hashes, and training parameters."""
+    return get_model_lineage_manifest()
+
+
+# -------------------------------------------------------------
+# SECURITY MONITORING & RESILIENCE ENDPOINTS
+# -------------------------------------------------------------
+@app.get("/api/security/status")
+def get_security_status():
+    """Retrieve runtime cryptographic artifact authentication state and security parameters."""
+    manifest = app_state.get("manifest")
+    has_model = app_state.get("prod_model") is not None
+    has_prep = app_state.get("preprocessor") is not None
+    auth_status = app_state.get("auth_status", "UNKNOWN")
+
+    sig_info = manifest.get("signature", {}) if manifest else {}
+
+    return {
+        "status": "success",
+        "auth_status": auth_status,
+        "is_authenticated": bool(auth_status == "AUTHENTICATED" and has_model and has_prep),
+        "signature_algorithm": sig_info.get("algorithm", "Ed25519"),
+        "key_id": sig_info.get("key_id", "aerosentinel-ed25519-v1"),
+        "signed_at": sig_info.get("signed_at"),
+        "public_key_hex": AEROSENTINEL_ED25519_PUBLIC_KEY,
+        "model_loaded": has_model,
+        "preprocessor_loaded": has_prep,
+        "verified_artifacts": list(manifest.get("artifacts_sha256", {}).keys()) if manifest else [],
+        "security_policy": "Fail-Closed Asymmetric Signature & Digest Verification (Pre-Deserialization)",
+        "advisory_disclaimer": (
+            "AeroSentinel provides ground-side ML integrity validation and offline threat evaluation. "
+            "It is not an airborne avionics defense system and does not certify operational flight safety."
+        ),
+    }
+
+
+@app.get("/api/security/attack-simulation")
+def get_attack_simulation_results():
+    """Retrieve verified offline telemetry attack simulation results and drift evasion outcomes."""
+    sim_path = REPORTS_DIR / "research" / "attack_simulation_summary.json"
+    if not sim_path.exists():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Attack simulation results have not been generated yet. Run scripts/simulate_attacks.py first.",
+        )
+    try:
+        with open(sim_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Could not read attack simulation summary: {e}",
+        )
+
